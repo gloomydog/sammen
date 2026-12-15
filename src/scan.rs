@@ -74,6 +74,27 @@ pub fn find_media(html: &str, base: &Url) -> Vec<String> {
     found.into_iter().map(|(_, u)| u).collect()
 }
 
+/// URL が Web ページか（動画ファイルなどへの直リンクなら false）。分からなければページとみなす
+pub async fn is_page(url: &str, referer: Option<&str>) -> bool {
+    let Ok(u) = Url::parse(url) else { return false };
+    if !matches!(u.scheme(), "http" | "https") || ext_rank(u.as_str()) < EXTS.len() {
+        return false;
+    }
+    let Ok(client) = Client::builder().user_agent(UA).timeout(Duration::from_secs(8)).build() else { return true };
+    let mut req = client.get(u);
+    if let Some(r) = referer {
+        req = req.header(header::REFERER, r);
+    }
+    // 本文は読まずに、種類だけ見る
+    match req.send().await {
+        Ok(r) => {
+            let ct = r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+            ct.is_empty() || ct.contains("html") || !r.status().is_success()
+        }
+        Err(_) => true,
+    }
+}
+
 /// ページを取得して動画 URL 候補を返す
 pub async fn scan(page: &str, referer: Option<&str>) -> Result<Vec<String>> {
     let base = Url::parse(page)?;

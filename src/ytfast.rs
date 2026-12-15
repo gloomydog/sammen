@@ -51,7 +51,7 @@ enum State {
     Failed(String),
 }
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Resolved, String>>>>>;
+type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
 /// 常駐している解決ヘルパー
 pub struct Resolver {
@@ -132,7 +132,7 @@ impl Resolver {
                     let Some(id) = v.get("id").and_then(Value::as_u64) else { continue };
                     let Some(reply) = pending.lock().unwrap().remove(&id) else { continue };
                     let r = if v["ok"].as_bool() == Some(true) {
-                        serde_json::from_value::<Resolved>(v).map_err(|e| e.to_string())
+                        Ok(v)
                     } else {
                         Err(v["error"].as_str().unwrap_or("unknown error").to_owned())
                     };
@@ -148,6 +148,17 @@ impl Resolver {
 
     /// URL を解決する。format は yt-dlp の形式指定、cookies は --cookies-from-browser の値
     pub async fn resolve(&self, url: &str, format: &str, cookies: Option<&str>) -> Result<Resolved> {
+        let v = self.request(json!({ "url": url, "format": format, "cookies_from_browser": cookies })).await?;
+        Ok(serde_json::from_value(v)?)
+    }
+
+    /// yt-dlp に専用の対応があるサイトか（何でも試す generic は含めない）
+    pub async fn supports(&self, url: &str) -> Result<bool> {
+        let v = self.request(json!({ "op": "supports", "url": url })).await?;
+        v["supported"].as_bool().context("bad reply from the helper")
+    }
+
+    async fn request(&self, mut req: Value) -> Result<Value> {
         // 読み込み完了を待つ（たいてい起動直後に済んでいる）
         let mut state = self.state.clone();
         let ready = tokio::time::timeout(Duration::from_secs(20), async {
@@ -171,7 +182,7 @@ impl Resolver {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, reply_rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, reply_tx);
-        let req = json!({ "id": id, "url": url, "format": format, "cookies_from_browser": cookies });
+        req["id"] = id.into();
         self.tx.send(req.to_string()).map_err(|_| anyhow!("the helper exited"))?;
         match tokio::time::timeout(Duration::from_secs(60), reply_rx).await {
             Ok(Ok(r)) => r.map_err(|e| anyhow!(e)),

@@ -3,6 +3,7 @@
 //! 旧名は mpvsync。互換性のため、通信の識別子（ALPN）とルームコードの鍵の導出には旧名を残している
 
 pub mod bilibili;
+pub mod browser;
 pub mod fileshare;
 pub mod room;
 pub mod scan;

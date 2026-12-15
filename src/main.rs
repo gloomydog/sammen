@@ -49,6 +49,12 @@ struct Cli {
     /// Use mpv's own yt-dlp for YouTube instead of the faster resident resolver
     #[arg(long, global = true)]
     no_fast_youtube: bool,
+    /// Do not use a hidden Chromium to find videos on sites yt-dlp does not support
+    #[arg(long, global = true)]
+    no_browser: bool,
+    /// Show that browser window, for sites where you have to press play yourself
+    #[arg(long, global = true, conflicts_with = "no_browser")]
+    show_browser: bool,
     /// Maximum video quality for YouTube and other yt-dlp sites: best, 2160, 1440, 1080, 720, 480 or 360
     #[arg(long, global = true, default_value = "1080", value_parser = parse_quality)]
     quality: ::std::option::Option<u32>,
@@ -92,6 +98,8 @@ async fn main() -> Result<()> {
         stream_files: !cli.no_stream_files,
         allow_private_urls: cli.allow_private_urls,
         fast_youtube: !cli.no_fast_youtube,
+        browser: !cli.no_browser,
+        show_browser: cli.show_browser,
         max_height: cli.quality,
         capture_mpv_log: false,
     };

@@ -15,7 +15,7 @@
 //! - ホストから来た URL がローカルや LAN を指していたら、既定では開かない
 //! - mpv の画面に出す文字列はプロパティ展開されないようにエスケープする
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,7 +35,7 @@ use tokio::task::JoinHandle;
 
 use crate::ytfast::{self, Resolver};
 use crate::fileshare::{self, Offer, Proxy, Serve};
-use crate::{bilibili, room, scan};
+use crate::{bilibili, browser, room, scan};
 
 /// 接続の識別子（旧名 mpvsync のまま）。互換性の確認は Join / Hello の `proto` で行う
 /// （ここを変えると古い版とは「接続失敗」としか出なくなるので変えない）
@@ -68,6 +68,8 @@ const MAX_MEMBERS: usize = 50;
 const MAX_CONNECTIONS: usize = MAX_MEMBERS * 2;
 /// 接続してからこの時間内に参加しなければ切る（空き枠を埋められないように）
 const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
+/// ブラウザで見つけた候補を開いてから、映像が出るのを待つ時間
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(20);
 /// 1 つの接続の送信待ちの上限。受け取らない相手でメモリが増え続けないようにする
 const SEND_QUEUE: usize = 4096;
 
@@ -102,6 +104,10 @@ pub struct Opts {
     pub allow_private_urls: bool,
     /// YouTube を常駐 yt-dlp で解決して速く再生を始める（失敗したら mpv の ytdl_hook に任せる）
     pub fast_youtube: bool,
+    /// 他の方法で開けないページを、隠れた Chromium で開いて動画を探す
+    pub browser: bool,
+    /// そのブラウザのウィンドウを表示する（自分で再生ボタンを押す必要があるサイト用）
+    pub show_browser: bool,
     /// 画質の上限（縦の画素数）。None なら最高画質。各自が自分の回線に合わせて選ぶ
     pub max_height: Option<u32>,
     /// mpv の端末出力を拾って Event::MpvLog に流す（GUI 用）
@@ -445,6 +451,11 @@ enum MpvEv {
     SeekDone(f64),
     /// ファイルを開けなかった
     LoadFailed(String),
+    /// 映像・音声が実際にデコードできているか
+    HasVideo(bool),
+    HasAudio(bool),
+    /// 終わりまで来て止まった
+    Eof(bool),
     Quit,
 }
 
@@ -501,6 +512,8 @@ struct Media {
     options: Map<String, Value>,
     /// YouTube の常駐ヘルパーで解決した直リンク（開けなければ mpv の yt-dlp でやり直す）
     via_ytfast: bool,
+    /// 開いているブラウザを通して再生する（再生が終わるまで閉じてはいけない）
+    via_browser: bool,
 }
 
 /// URL を mpv で開ける形にする。bilibili の解決があるので時間がかかることがある
@@ -541,7 +554,7 @@ async fn prepare_url(
         if let Some(a) = &b.audio {
             set("audio-files-append", a);
         }
-        return Ok(Media { target: b.video, options: o, via_ytfast: false });
+        return Ok(Media { target: b.video, options: o, via_ytfast: false, via_browser: false });
     }
     if let Some(r) = referer {
         set("referrer", r);
@@ -551,7 +564,85 @@ async fn prepare_url(
     if opts.max_height.is_some() {
         set("ytdl-format", &ytdl_format(opts));
     }
-    Ok(Media { target: url.to_owned(), options: o, via_ytfast: false })
+    Ok(Media { target: url.to_owned(), options: o, via_ytfast: false, via_browser: false })
+}
+
+/// mpv のキー・値リストの値。カンマなどが入っていても 1 つの値になるように長さを付ける
+fn kv(key: &str, value: &str) -> String {
+    format!("{key}=%{}%{value}", value.len())
+}
+
+/// ブラウザで見つけた候補を mpv に渡す形にする
+fn browser_media(p: &browser::Plan, title: &str, cookies: &Path) -> Media {
+    use browser::Mode;
+    let mut o = Map::new();
+    let mut set = |k: &str, v: &str| {
+        o.insert(k.into(), Value::String(v.into()));
+    };
+    let title = clean(title, 300);
+    if !title.is_empty() {
+        set("force-media-title", &title);
+    }
+    // HLS のセグメントが .jpg などの名前でも開けるように、ffmpeg の拡張子の検査を切る
+    set("demuxer-lavf-o", "extension_picky=0,allowed_segment_extensions=ALL");
+    if let Some(b) = &p.hls_bitrate {
+        set("hls-bitrate", b);
+    }
+    if let Some(a) = &p.audio {
+        set("audio-files-append", a);
+    }
+    if p.mode != Mode::Browser {
+        // ブラウザが実際に送った値を使う
+        let cookies = cookies.to_string_lossy();
+        set("referrer", &p.referer);
+        set("user-agent", &p.user_agent);
+        set("cookies", "yes");
+        set("cookies-file", &cookies);
+        if let Some(origin) = &p.origin {
+            set("http-header-fields", &format!("Origin: {origin}"));
+        }
+        if p.mode == Mode::Direct {
+            // 開けなかったときに ytdl_hook が横から拾うと、中身のないものが「開けた」ことになり、
+            // 次の候補へ進めない（照合されるのは https:// を除いた URL）。ytdl=no は使えない（上の注意）ので、このホストだけ対象から外す
+            if let Some(host) = reqwest::Url::parse(&p.video).ok().as_ref().and_then(|u| u.host_str()) {
+                let pattern: String = host
+                    .chars()
+                    .flat_map(|c| (!c.is_ascii_alphanumeric()).then_some('%').into_iter().chain([c]))
+                    .collect();
+                set("script-opts-append", &format!("ytdl_hook-exclude=^{pattern}"));
+            }
+        }
+        if p.mode == Mode::Ytdl {
+            let mut raw = vec![kv("cookies", &cookies), kv("referer", &p.referer), kv("user-agent", &p.user_agent)];
+            if let Some(origin) = &p.origin {
+                raw.push(kv("add-header", &format!("Origin:{origin}")));
+            }
+            set("ytdl-raw-options", &raw.join(","));
+        }
+    }
+    // ytdl:// を付けると、mpv が自分で開こうとせず最初から yt-dlp に渡す
+    let target = if p.mode == Mode::Ytdl { format!("ytdl://{}", p.video) } else { p.video.clone() };
+    Media { target, options: o, via_ytfast: false, via_browser: p.mode == Mode::Browser }
+}
+
+/// 候補の説明（ログ用）
+fn plan_label(p: &browser::Plan) -> String {
+    let how = match p.mode {
+        browser::Mode::Direct => "",
+        browser::Mode::Browser => ", through the browser",
+        browser::Mode::Ytdl => ", through yt-dlp",
+    };
+    format!("{}{how}", p.desc)
+}
+
+/// 先にブラウザで探すべきページか。yt-dlp に専用の対応がないサイトでは、yt-dlp や HTML の検索が
+/// 広告などの別の動画を拾って「開けた」ことになりやすいので、実際の通信を見る方が確か
+async fn wants_browser_first(url: &str, referer: Option<&str>) -> bool {
+    if ytfast::is_youtube(url) || bilibili::is_bilibili(url) || !scan::is_page(url, referer).await {
+        return false;
+    }
+    let Ok(yt) = ytfast::shared() else { return false };
+    matches!(yt.supports(url).await, Ok(false))
 }
 
 /// 選べる画質の上限
@@ -599,7 +690,7 @@ async fn prepare_youtube(yt: &Resolver, url: &str, referer: Option<&str>, opts: 
         set("referrer", rf);
     }
     let msg = format!("[youtube] ready in {:.1}s ({})", r.seconds, r.format);
-    Ok((Media { target: r.video, options: o, via_ytfast: true }, msg))
+    Ok((Media { target: r.video, options: o, via_ytfast: true, via_browser: false }, msg))
 }
 
 /// ホストが配信しているファイルを、参加者のローカル HTTP サーバー経由で開く
@@ -612,7 +703,7 @@ fn streamed(proxy: &Proxy, epoch: u64, name: &str) -> Media {
     // ホストとの接続が切れても、つながり直したら続きから読む
     set("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_http_error=5xx,reconnect_delay_max=5");
     set("cache", "yes");
-    Media { target: proxy.url(epoch, name), options: o, via_ytfast: false }
+    Media { target: proxy.url(epoch, name), options: o, via_ytfast: false, via_browser: false }
 }
 
 /// Source を mpv で開ける形にする。local は自分が指定したファイルの本当のパス。
@@ -658,7 +749,7 @@ async fn prepare(
                 }
             };
             log(&ui, format!("Playing local file {}", path.display()));
-            Ok(Media { target: path.to_string_lossy().into_owned(), options: Map::new(), via_ytfast: false })
+            Ok(Media { target: path.to_string_lossy().into_owned(), options: Map::new(), via_ytfast: false, via_browser: false })
         }
     }
 }
@@ -771,6 +862,9 @@ async fn spawn_mpv(opts: &Opts, ui: &Sink) -> Result<(Mpv, UnboundedReceiver<Mpv
                     (Some("playback-time"), d) => d.as_f64().map(MpvEv::Time),
                     (Some("duration"), d) => d.as_f64().map(MpvEv::Duration),
                     (Some("speed"), d) => d.as_f64().map(MpvEv::Speed),
+                    (Some("video-params/w"), d) => Some(MpvEv::HasVideo(d.is_number())),
+                    (Some("audio-params/samplerate"), d) => Some(MpvEv::HasAudio(d.is_number())),
+                    (Some("eof-reached"), d) => Some(MpvEv::Eof(d.as_bool() == Some(true))),
                     _ => None,
                 },
                 Some("file-loaded") => Some(MpvEv::FileLoaded),
@@ -801,6 +895,9 @@ async fn spawn_mpv(opts: &Opts, ui: &Sink) -> Result<(Mpv, UnboundedReceiver<Mpv
     mpv.cmd(json!(["observe_property", 3, "duration"]));
     mpv.cmd(json!(["observe_property", 4, "speed"]));
     mpv.cmd(json!(["observe_property", 5, "paused-for-cache"]));
+    mpv.cmd(json!(["observe_property", 6, "video-params/w"]));
+    mpv.cmd(json!(["observe_property", 7, "audio-params/samplerate"]));
+    mpv.cmd(json!(["observe_property", 8, "eof-reached"]));
     Ok((mpv, ev_rx, child, guard))
 }
 
@@ -1067,6 +1164,12 @@ fn user_speed(reported: f64, actual: f64, base: f64) -> f64 {
 enum Internal {
     /// prepare（またはページ解析）が終わった
     Ready { epoch: u64, media: Result<Media> },
+    /// HTML に動画の URL がなかった
+    NotInPage { epoch: u64, err: String },
+    /// yt-dlp に専用の対応がないページなので、先にブラウザで探す
+    UseBrowser { epoch: u64 },
+    /// ブラウザでの検索が終わった。候補は (説明, 開き方) で、試す順
+    Grabbed { epoch: u64, found: Result<(VecDeque<(String, Media)>, browser::Grab)> },
 }
 
 struct Member {
@@ -1111,6 +1214,22 @@ struct Session {
     local: Option<PathBuf>,
     epoch: u64,
     scanned: bool,
+    /// ブラウザでの検索を試したか
+    browsed: bool,
+    /// ブラウザで見つけた候補のうち、まだ試していないもの
+    candidates: VecDeque<(String, Media)>,
+    /// 今の動画のために開いているブラウザ（捨てると閉じる）
+    grab: Option<browser::Grab>,
+    /// 今 mpv に渡しているものがブラウザを通すか
+    via_browser: bool,
+    /// ブラウザでしか開けなかったページ。読み込み直すときは最初からブラウザを使う
+    browser_page: Option<String>,
+    /// 先にブラウザを試している（だめなら yt-dlp と HTML の検索に進む）
+    browser_first: bool,
+    /// ブラウザの候補を開いたが、まだ再生できると確かめていない（確かめ始めた時刻）
+    confirming: Option<Instant>,
+    has_video: bool,
+    has_audio: bool,
     loaded: bool,
     /// 動画切り替え直後で読み込み中（待ち合わせの対象）
     switching: bool,
@@ -1178,6 +1297,15 @@ impl Session {
             local: None,
             epoch: 0,
             scanned: false,
+            browsed: false,
+            candidates: VecDeque::new(),
+            grab: None,
+            via_browser: false,
+            browser_page: None,
+            browser_first: false,
+            confirming: None,
+            has_video: false,
+            has_audio: false,
             loaded: false,
             switching: false,
             cache_wait: false,
@@ -1251,6 +1379,13 @@ impl Session {
         self.local = local.clone();
         self.epoch = epoch;
         self.scanned = false;
+        self.browsed = false;
+        self.candidates.clear();
+        self.grab = None;
+        self.browser_first = false;
+        self.confirming = None;
+        self.via_browser = false;
+        self.via_ytfast = false;
         self.loaded = false;
         self.seeking = false;
         self.switching = switching;
@@ -1265,9 +1400,22 @@ impl Session {
                 _ => None,
             };
         }
+        if let Source::Url { url, .. } = &source {
+            if self.opts.browser && self.browser_page.as_deref() == Some(url) {
+                self.browser_first = true;
+                self.try_browser("");
+                return;
+            }
+        }
         let (opts, ui, tx, yt) = (self.opts.clone(), self.ui.clone(), self.int_tx.clone(), self.yt.clone());
         let proxy = self.proxy.clone().map(|p| (p, epoch));
         tokio::spawn(async move {
+            if let Source::Url { url, referer } = &source {
+                if opts.browser && wants_browser_first(url, referer.as_deref()).await {
+                    let _ = tx.send(Internal::UseBrowser { epoch });
+                    return;
+                }
+            }
             let media = prepare(source, local, opts, ui, yt, proxy).await;
             let _ = tx.send(Internal::Ready { epoch, media });
         });
@@ -1290,28 +1438,142 @@ impl Session {
     fn on_internal(&mut self, ev: Internal) {
         match ev {
             Internal::Ready { epoch, .. } if epoch != self.epoch => {} // 古い動画のもの
-            Internal::Ready { media: Ok(m), .. } => {
-                if debug() {
-                    eprintln!("[dbg load] {m:?} resume_at={:?} time={}", self.resume_at, self.time);
-                }
-                self.via_ytfast = m.via_ytfast;
-                let mut m = m;
-                // 読み込み直後のシークは mpv に無視されることがあるので、開始位置として渡す
-                if let Some(t) = self.resume_at.filter(|t| *t > 1.0) {
-                    m.options.insert("start".into(), Value::String(format!("{t:.3}")));
-                }
-                self.mpv.load(&m);
-                self.sync_mpv_pause();
-            }
+            Internal::Ready { media: Ok(m), .. } => self.open_media(m),
             Internal::Ready { media: Err(e), .. } => {
+                self.log(format!("Could not play: {e:#}"));
+                self.give_up_loading();
+            }
+            Internal::NotInPage { epoch, .. } | Internal::UseBrowser { epoch } | Internal::Grabbed { epoch, .. } if epoch != self.epoch => {}
+            Internal::NotInPage { err, .. } => self.try_browser(&err),
+            Internal::UseBrowser { .. } => {
+                self.browser_first = true;
+                self.try_browser("");
+            }
+            // 探している間に mpv が閉じられた
+            Internal::Grabbed { .. } if !self.player_open => {}
+            Internal::Grabbed { found: Ok((candidates, grab)), .. } => {
+                self.candidates = candidates;
+                self.grab = Some(grab);
+                self.next_candidate();
+            }
+            Internal::Grabbed { found: Err(e), .. } if self.browser_first => self.after_browser(&format!("{e:#}")),
+            Internal::Grabbed { found: Err(e), .. } => {
                 self.log(format!("Could not play: {e:#}"));
                 self.give_up_loading();
             }
         }
     }
 
+    /// 開けるようになったものを mpv に渡す
+    fn open_media(&mut self, mut m: Media) {
+        if debug() {
+            eprintln!("[dbg load] {m:?} resume_at={:?} time={}", self.resume_at, self.time);
+        }
+        self.via_ytfast = m.via_ytfast;
+        self.via_browser = m.via_browser;
+        // 読み込み直後のシークは mpv に無視されることがあるので、開始位置として渡す
+        if let Some(t) = self.resume_at.filter(|t| *t > 1.0) {
+            m.options.insert("start".into(), Value::String(format!("{t:.3}")));
+        }
+        self.confirming = None;
+        self.mpv.load(&m);
+        self.sync_mpv_pause();
+    }
+
+    /// ブラウザで見つけた次の候補を開く。なければ false
+    fn next_candidate(&mut self) -> bool {
+        let Some((label, m)) = self.candidates.pop_front() else { return false };
+        self.log(format!("[browser] trying {label}"));
+        self.open_media(m);
+        true
+    }
+
+    /// 先に試したブラウザではだめだったので、普通の方法（yt-dlp → HTML の検索）に進む
+    fn after_browser(&mut self, err: &str) {
+        self.browser_first = false;
+        self.grab = None;
+        self.log(format!("[browser] {err}; trying yt-dlp instead"));
+        let (source, opts, ui, tx, epoch) =
+            (self.source.clone(), self.opts.clone(), self.ui.clone(), self.int_tx.clone(), self.epoch);
+        tokio::spawn(async move {
+            let media = prepare(source, None, opts, ui, None, None).await;
+            let _ = tx.send(Internal::Ready { epoch, media });
+        });
+    }
+
+    /// 開いた候補が本当に再生できそうか調べる。mpv は、画像に偽装したセグメントなどを
+    /// 「読み込めた」と報告したまま何も映さないことがある
+    fn check_candidate(&mut self, eof: bool) {
+        let Some(since) = self.confirming else { return };
+        let late = since.elapsed() > CONFIRM_TIMEOUT;
+        if self.has_video || (self.has_audio && (late || eof)) {
+            self.confirming = None;
+            self.on_file_loaded();
+        } else if late || eof {
+            self.confirming = None;
+            self.on_load_failed("nothing playable in it".into());
+        }
+    }
+
+    /// ページをブラウザで開き、通信を監視して動画を探す
+    fn try_browser(&mut self, err: &str) {
+        let page = match &self.source {
+            Source::Url { url, referer } => {
+                reqwest::Url::parse(url).ok().filter(|u| matches!(u.scheme(), "http" | "https")).map(|u| (u, referer.clone()))
+            }
+            _ => None,
+        };
+        let allowed = self.opts.browser && !std::mem::replace(&mut self.browsed, true);
+        let Some((page, referer)) = page.filter(|_| allowed) else {
+            self.log(format!("Could not play: {err}"));
+            self.give_up_loading();
+            return;
+        };
+        let why = if err.is_empty() { String::new() } else { format!("{err}. ") };
+        self.log(if self.opts.show_browser {
+            format!("{why}Opening the page in a browser window; start the video there if it doesn't start by itself…")
+        } else {
+            format!("{why}Opening the page in a hidden browser to find the video (up to a minute)…")
+        });
+        let (opts, ui, tx, epoch) = (self.opts.clone(), self.ui.clone(), self.int_tx.clone(), self.epoch);
+        // 公開のページから自分の PC や LAN の中へはアクセスさせない。LAN 内のページを自分で開くときはよい
+        // （ネットワークから来た LAN 内の URL は check_remote で断っている）
+        let allow_private = opts.allow_private_urls || is_private_url(&page);
+        tokio::spawn(async move {
+            let found = async {
+                let sink = ui.clone();
+                let req = browser::Request {
+                    url: page.as_str(),
+                    referer: referer.as_deref(),
+                    allow_private,
+                    headed: opts.show_browser,
+                    max_height: opts.max_height,
+                };
+                let f = browser::grab(req, move |s| log(&sink, clean(&s, 400))).await?;
+                let ok = |u: &String| {
+                    reqwest::Url::parse(u).is_ok_and(|u| {
+                        matches!(u.scheme(), "http" | "https") && (allow_private || !is_private_url(&u))
+                    })
+                };
+                let list: VecDeque<_> = f
+                    .plans
+                    .iter()
+                    .filter(|p| p.source.iter().all(ok))
+                    .map(|p| (plan_label(p), browser_media(p, &f.title, &f.grab.cookies)))
+                    .collect();
+                if list.is_empty() {
+                    bail!("the page only links to videos on a local or LAN address");
+                }
+                Ok((list, f.grab))
+            }
+            .await;
+            let _ = tx.send(Internal::Grabbed { epoch, found });
+        });
+    }
+
     /// 読み込みに失敗したので、他の人を待たせないようにする
     fn give_up_loading(&mut self) {
+        self.grab = None;
         self.switching = false;
         self.update_buffering();
     }
@@ -1342,6 +1604,11 @@ impl Session {
     fn on_player_closed(&mut self) {
         self.player_open = false;
         self.mpv = Mpv::closed();
+        self.candidates.clear();
+        self.grab = None;
+        self.confirming = None;
+        self.has_video = false;
+        self.has_audio = false;
         self.loaded = false;
         self.switching = false;
         self.cache_wait = false;
@@ -1707,26 +1974,20 @@ impl Session {
                 }
             }
             MpvEv::Duration(d) => self.duration = Some(d),
-            MpvEv::FileLoaded => {
-                self.loaded = true;
-                if self.reopened {
-                    // 起動し直した mpv は速度 1 から始まるので、共有の速度に戻す
-                    self.speed = 0.0;
-                    self.set_speed(self.base_speed);
+            MpvEv::FileLoaded if self.grab.is_some() => {
+                self.confirming = Some(Instant::now());
+                self.check_candidate(false);
+            }
+            MpvEv::FileLoaded => self.on_file_loaded(),
+            MpvEv::HasVideo(on) => {
+                self.has_video = on;
+                self.check_candidate(false);
+            }
+            MpvEv::HasAudio(on) => self.has_audio = on,
+            MpvEv::Eof(on) => {
+                if on {
+                    self.check_candidate(true);
                 }
-                if self.resume_at.is_some_and(|t| t <= 1.0) {
-                    self.resume_at = None;
-                }
-                self.switching = false;
-                self.update_buffering();
-                self.log("Loaded");
-                self.mpv.osd(if self.is_host {
-                    "sammen: hosting — playback is synced with everyone"
-                } else {
-                    "sammen: joined"
-                });
-                self.sync_mpv_pause();
-                self.publish_sync();
             }
             MpvEv::CacheWait(on) => {
                 self.cache_wait = on;
@@ -1801,7 +2062,39 @@ impl Session {
         }
     }
 
+    fn on_file_loaded(&mut self) {
+        self.loaded = true;
+        self.candidates.clear();
+        if let Some(g) = &self.grab {
+            if let Source::Url { url, .. } = &self.source {
+                self.browser_page = Some(url.clone());
+            }
+            if !self.via_browser {
+                g.close_browser(); // mpv が直接取れたのでもう要らない
+            }
+        }
+        if self.reopened {
+            // 起動し直した mpv は速度 1 から始まるので、共有の速度に戻す
+            self.speed = 0.0;
+            self.set_speed(self.base_speed);
+        }
+        if self.resume_at.is_some_and(|t| t <= 1.0) {
+            self.resume_at = None;
+        }
+        self.switching = false;
+        self.update_buffering();
+        self.log("Loaded");
+        self.mpv.osd(if self.is_host {
+            "sammen: hosting — playback is synced with everyone"
+        } else {
+            "sammen: joined"
+        });
+        self.sync_mpv_pause();
+        self.publish_sync();
+    }
+
     fn on_load_failed(&mut self, err: String) {
+        self.confirming = None;
         // 常駐ヘルパーの直リンクが開けなかった: mpv 自身の yt-dlp でやり直す
         if std::mem::take(&mut self.via_ytfast) && !self.loaded {
             self.log(format!("Could not open the fast YouTube link ({err}); retrying with mpv's yt-dlp"));
@@ -1813,12 +2106,25 @@ impl Session {
             });
             return;
         }
+        if !self.loaded && !self.candidates.is_empty() {
+            self.log(format!("[browser] that did not work ({err})"));
+            self.next_candidate();
+            return;
+        }
+        if !self.loaded && self.browser_first {
+            self.after_browser(&format!("none of the videos found could be played ({err})"));
+            return;
+        }
         let page = match &self.source {
             Source::Url { url, referer } if url.starts_with("http://") || url.starts_with("https://") => {
                 Some((url.clone(), referer.clone()))
             }
             _ => None,
         };
+        if page.is_some() && !self.loaded && self.scanned && !self.browsed {
+            self.try_browser(&format!("Could not open the video URL in the page ({err})"));
+            return;
+        }
         let can_scan = !self.loaded && !std::mem::replace(&mut self.scanned, true);
         let Some((page, referer)) = page.filter(|_| can_scan) else {
             self.log(format!("Could not play: {err}"));
@@ -1845,13 +2151,16 @@ impl Session {
                     // 動画サーバーはたいてい元ページを Referer として要求する
                     let mut o = Map::new();
                     o.insert("referrer".into(), Value::String(referer.unwrap_or(page)));
-                    Ok(Media { target: found[0].clone(), options: o, via_ytfast: false })
+                    Ok(Media { target: found[0].clone(), options: o, via_ytfast: false, via_browser: false })
                 }
-                Ok(_) => Err(anyhow!(
-                    "no video URL in the page (pages that load video with JavaScript are not supported; \
-                     find the .m3u8/.mp4 URL in your browser's developer tools and use it directly)"
-                )),
-                Err(e) => Err(e.context("could not fetch the page")),
+                Ok(_) => {
+                    let _ = tx.send(Internal::NotInPage { epoch, err: "No video URL in the page's HTML".into() });
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(Internal::NotInPage { epoch, err: format!("Could not scan the page: {e:#}") });
+                    return;
+                }
             };
             let _ = tx.send(Internal::Ready { epoch, media });
         });
@@ -2072,6 +2381,7 @@ impl Session {
     }
 
     fn tick(&mut self) {
+        self.check_candidate(false);
         if self.is_host {
             // 長く読み込んでいる人は待たない
             let expired: Vec<PeerId> =
@@ -2515,5 +2825,32 @@ mod tests {
     fn clean_strips_controls_and_limits() {
         assert_eq!(clean(" a\u{1b}[31mb\n ", 10), "a[31mb");
         assert_eq!(clean("abcdef", 3), "abc…");
+    }
+
+    #[test]
+    fn browser_candidates_become_mpv_options() {
+        let mut p = browser::Plan {
+            desc: "HLS".into(),
+            mode: browser::Mode::Ytdl,
+            video: "https://cdn.example/a,b.m3u8".into(),
+            audio: None,
+            source: vec![],
+            referer: "https://example.com/?a=1,exec=x".into(),
+            origin: Some("https://example.com".into()),
+            user_agent: "UA (KHTML, like Gecko)".into(),
+            hls_bitrate: Some("max".into()),
+        };
+        let m = browser_media(&p, "t", Path::new("/run/c"));
+        assert_eq!(m.target, "ytdl://https://cdn.example/a,b.m3u8");
+        // カンマ入りの値が別のオプションとして読まれない
+        let raw = m.options["ytdl-raw-options"].as_str().unwrap();
+        assert!(raw.contains("referer=%31%https://example.com/?a=1,exec=x,user-agent=%22%UA"), "{raw}");
+        p.mode = browser::Mode::Direct;
+        let m = browser_media(&p, "t", Path::new("/run/c"));
+        assert_eq!(m.options["script-opts-append"], "ytdl_hook-exclude=^cdn%.example");
+        // プロキシ経由なら Cookie などは渡さない
+        p.mode = browser::Mode::Browser;
+        let m = browser_media(&p, "t", Path::new("/run/c"));
+        assert!(m.via_browser && !m.options.contains_key("cookies-file") && !m.options.contains_key("referrer"));
     }
 }

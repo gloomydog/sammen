@@ -111,6 +111,15 @@ for line in sys.stdin:
     except ValueError:
         continue
     rid = req.get("id")
+    if req.get("op") == "supports":
+        # 専用の対応があるサイトか（何でも試す generic は数えない）
+        try:
+            ies = yt_dlp.extractor.gen_extractor_classes()
+            hit = any(ie.ie_key() != "Generic" and ie.suitable(req["url"]) for ie in ies)
+            out({"id": rid, "ok": True, "supported": hit})
+        except Exception as e:
+            out({"id": rid, "ok": False, "error": str(e)[:500]})
+        continue
     try:
         fmt = req.get("format") or "bestvideo+bestaudio/best"
         cookies = req.get("cookies_from_browser")

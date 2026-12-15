@@ -30,7 +30,8 @@ README は「使い方」、このメモは「なぜこう作ったか・調べ�
 | `src/bilibili.rs` | bilibili の API から直リンクを得る |
 | `src/ytfast.rs` + `ytfast.py` | YouTube 用の常駐 yt-dlp ヘルパー |
 | `src/fileshare.rs` | ホストのローカルファイルを参加者へ配信する |
-| `src/scan.rs` | 開けなかったページの HTML から動画 URL を探す最後の手段 |
+| `src/scan.rs` | 開けなかったページの HTML から動画 URL を探す |
+| `src/browser.rs` + `browser.py` | それでも見つからないページを Chromium で開いて探す最後の手段 |
 | `src/main.rs` | CLI |
 | `src/bin/sammen-gui.rs` | GUI（egui）。表示名は sammen |
 
@@ -253,6 +254,34 @@ yt-dlp には `EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE` という、既定�
 - 1080p 以上は SESSDATA（ログインの cookie）が要る。SESSDATA は保存しない
 - 遅い・つながらない CDN を避けて選び直せる（`--cdn`）
 - 直リンクには Referer と User-Agent が必須なので、mpv にファイル単位のオプションで渡す
+
+---
+
+## 6.5 ブラウザでの検索（2026-12-15 追加）
+
+元は `grab_video_url.py`（単体のツール。検出の原理と失敗例は `grab_video_url.md`）。
+
+- 順番：yt-dlp に専用の対応があるサイトは mpv + yt-dlp → HTML の検索 → ブラウザ。**ないサイトはブラウザが先**で、だめなら残りを試す
+  - 最初はどのサイトでもブラウザを最後にしていたが、yt-dlp の generic や HTML の検索が広告などの別の動画を「開けた」ことにして、元のツールで見られたサイトが見られなくなった
+  - 専用の対応の有無は常駐ヘルパーに聞く（`op: supports`）。動画ファイルへの直リンクは Content-Type で見分けて、ブラウザを通さない
+- ブラウザの候補は `file-loaded` だけでは成功とみなさず、`video-params` が出るまで待つ（`check_candidate`）。PNG に偽装したセグメントなどは、mpv が「読み込めた」と言ったまま何も映さない
+- Rust（CDP を直接）ではなく Python + Playwright のまま組み込んだ。Rust 版は iframe の中の通信の取りこぼしが多かったため。`ytfast` と同じく埋め込んで `python3 -I -c` で起動する
+- 候補ごとに「mpv で直接 → ブラウザ経由（HLS だけ）→ yt-dlp 経由」。`end-file` の error で次へ進む（元のツールは mpv の終了コードで見ていた）
+- 元のツールから変えたところ
+  - 取得（Playwright は 1 スレッドだけ）と mpv への書き出し（接続ごとのスレッド）を分けた。映像と音声が別のとき、mpv が映像の受け取りを止めると音声も渡せなくなりうるため
+  - Range に対応（`EXT-X-BYTERANGE` の HLS 用）
+  - 生放送のプレイリストは、ブラウザが受け取った本文を使うのは最初の 1 回だけ
+  - 画質の上限を、マスターの `BANDWIDTH` から `hls-bitrate` に直して反映
+- ブラウザは見つけたあとも開いておく。mpv が直接開けたら閉じる。経由しているなら動画の切り替え・mpv を閉じる・終了まで開いておく（ヘルパーの標準入力を閉じると片付く）
+- 一度ブラウザで開けたページは `browser_page` に覚え、画質の変更や開き直しでは最初からブラウザを使う
+- 落とし穴：直接の候補が 403 でも、mpv の ytdl_hook が自動で拾って中身のない動画を「開けた」ことにし、次の候補へ進まないことがあった。`script-opts-append=ytdl_hook-exclude=^<ホスト>`（`https://` を除いた URL と照合される） をファイル単位で渡して防ぐ（`ytdl=no` は 5 節の理由で使えない）
+- 落とし穴：AES-128 で暗号化されたセグメントに「偽装の除去」をかけると、偶然 TS の目印に一致して中身を削ることがある（テストで約 100 KB 削られた）。`#EXT-X-KEY` のあるセグメントは対象外にした（元のツールにはこの問題が残っている）
+- 安全のため
+  - Playwright の既定は `--no-sandbox` なので、`chromium_sandbox=True` を必ず付ける
+  - 公開のページから LAN へのアクセスは `--host-resolver-rules` で止める（IP の直書きとリダイレクトにも効く。`route` はリダイレクトに効かず、全部の通信が遅くなる）
+  - プロキシの URL には推測できない秘密を入れる。Cookie のファイルは `$XDG_RUNTIME_DIR` に 0600 で作り、使い終わったら消す
+- Cloudflare の確認画面は、応答ヘッダーの `cf-mitigated: challenge` で見分ける（題名は言語で変わる）。隠れたブラウザでは 10 秒待って通らなければあきらめ、理由をログに出す。判定のすり抜けはしない
+- 待ち時間の短縮や画像のブロックは、再生できないサイトが出たので入れない（`grab_video_url.md` の 6 節）
 
 ---
 

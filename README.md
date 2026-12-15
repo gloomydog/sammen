@@ -8,6 +8,7 @@ mpv で同期再生する、サーバーなしの watch party。
 - yt-dlp が対応しているサイト（YouTube、ニコニコなど）とローカルファイルをそのまま扱える
 - bilibili は yt-dlp が弾かれる（HTTP 412）ので、API から直接 CDN の URL を取得して再生する
 - yt-dlp で開けないページは、HTML 内の動画 URL（og:video / `<video>` / `.m3u8` `.mp4` など）を探して再生する
+- yt-dlp が対応していないサイトは、隠れた Chromium でページを開いて通信を監視し、動画を探して再生する（JavaScript で後から読み込むサイト用）
 - CLI 版 `sammen` と、軽量な GUI 版 `sammen-gui`（egui）がある
 - 通信は [iroh](https://iroh.computer)（QUIC）。NAT越えを試み、無理ならn0の公開リレー経由。自前のサーバーは不要
 - 誰が操作しても全員に反映される（再生/停止・シーク・再生速度・動画の切り替え）。誰が操作したかは mpv の画面に出る
@@ -21,6 +22,7 @@ mpv で同期再生する、サーバーなしの watch party。
 
 ```sh
 sudo pacman -S mpv yt-dlp rust
+sudo pacman -S chromium python-playwright   # 任意: yt-dlp が対応していないサイトをブラウザで開いて再生する
 ```
 
 ## ビルド
@@ -136,6 +138,17 @@ mpv 標準の yt-dlp 連携は、動画ごとに yt-dlp を起動し直して Yo
 
 python3 から `yt_dlp` を import できない環境（単体バイナリ版の yt-dlp など）や、解決に失敗したとき、`--ytdl-raw-options…` を自分で渡したときは、自動で mpv 標準の方法に戻る。無効にするには `--no-fast-youtube`（GUI: Advanced の Fast YouTube start）。
 
+### yt-dlp が対応していないサイト（ブラウザで探す）
+
+yt-dlp に専用の対応がないサイトと、他の方法で開けなかったページは、隠れた Chromium で開いて通信を監視し（開発者ツールの Network タブと同じ）、見つけた動画を順に試す。`chromium`（か Google Chrome）と `python-playwright` が必要。再生が始まるまで 10 秒〜1 分ほどかかる。
+
+- ページの URL をそのまま渡すだけでよい。参加者に送るのはページの URL で、動画は各自が自分のブラウザで探すので、**参加者側にも同じものが必要**
+- mpv が直接取れない動画（ブラウザ以外を断るサイトなど）は、再生が終わるまでブラウザを裏で開いておき、その中を通して取る
+- 自分で再生ボタンを押す必要があるサイトは `--show-browser`（GUI: Advanced の Show the browser window）でウィンドウを表示して操作する
+- 普段のブラウザとは別の空の環境で開くので、ログインが必要なサイトには使えない
+- DRM（Widevine など）付きの動画は再生できない
+- 使わないときは `--no-browser`（GUI: Find videos with a browser を外す）。参加者側では、ホストが選んだページが自分の PC のブラウザで開かれることになる。Chromium のサンドボックスの中で動かし、ページから自分の PC や LAN（IP の直書きとローカル用のドメイン名）へのアクセスは止めている（`--allow-private-urls` を付けたときと、LAN 内のページを自分で開いたときを除く）
+
 ### mpv オプションを渡す
 
 ```sh
@@ -144,7 +157,7 @@ sammen --mpv-arg='--ytdl-format=bv*[height<=1080]+ba/b' --mpv-arg=--hwdec=auto h
 
 ## 仕組み
 
-コード: `src/session.rs`（同期のコア。`Event` を出し `Cmd` を受ける）、`src/room.rs`（ルームコード）、`src/main.rs`（CLI）、`src/bin/sammen-gui.rs`（GUI）、`src/bilibili.rs`、`src/scan.rs`
+コード: `src/session.rs`（同期のコア。`Event` を出し `Cmd` を受ける）、`src/room.rs`（ルームコード）、`src/main.rs`（CLI）、`src/bin/sammen-gui.rs`（GUI）、`src/bilibili.rs`、`src/scan.rs`、`src/browser.rs` + `browser.py`（ブラウザでの検索）
 
 ```
   host (mpv) ──IPC── sammen ═══ iroh/QUIC ═══ sammen ──IPC── (mpv) guest
@@ -176,4 +189,4 @@ sammen --mpv-arg='--ytdl-format=bv*[height<=1080]+ba/b' --mpv-arg=--hwdec=auto h
 - 途中参加した人の読み込みは待たない（他の人の再生は止まらない）
 - mpv で速度キー（`[` `]`）を押したときと `set speed` で直接指定したときを区別できないので、補正中に変えると 0.05 刻みに近い方の値として共有する
 - mpv の操作に Unix ソケットを使っているので Windows では動かない（Linux / macOS）
-- ページ内の動画 URL 探しは HTML に書かれているものだけ。JavaScript で後から読み込むページは非対応
+- ブラウザでの検索は、独自の暗号化・DRM・ログインが必要なサイト、ボット判定の厳しいサイトでは動かない

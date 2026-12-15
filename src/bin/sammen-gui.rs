@@ -371,6 +371,11 @@ struct Form {
     /// YouTube を常駐 yt-dlp で速く解決する
     #[serde(default = "yes")]
     fast_youtube: bool,
+    /// yt-dlp で開けないページを隠れたブラウザで開いて動画を探す
+    #[serde(default = "yes")]
+    browser: bool,
+    /// そのブラウザのウィンドウを表示する
+    show_browser: bool,
     /// 画質の上限（0 = 最高画質）
     #[serde(default = "default_quality")]
     quality: u32,
@@ -398,6 +403,8 @@ impl Default for Form {
             allow_private_urls: false,
             stream_files: true,
             fast_youtube: true,
+            browser: true,
+            show_browser: false,
             quality: default_quality(),
             remember_urls: false,
             theme: Theme::default(),
@@ -437,6 +444,8 @@ impl Form {
             allow_private_urls: self.allow_private_urls,
             stream_files: self.stream_files,
             fast_youtube: self.fast_youtube,
+            browser: self.browser,
+            show_browser: self.browser && self.show_browser,
             max_height: (self.quality != 0).then_some(self.quality),
             capture_mpv_log: true,
         }
@@ -785,6 +794,10 @@ impl App {
                             );
                             ui.checkbox(&mut f.fast_youtube, "Fast YouTube start")
                                 .on_hover_text("Keeps yt-dlp loaded in the background and uses YouTube clients\nthat skip the slow JavaScript challenge: videos start in a few seconds.");
+                            ui.checkbox(&mut f.browser, "Find videos with a browser")
+                                .on_hover_text("For sites yt-dlp does not support: opens the page in a hidden Chromium and looks for the video.\nNeeds chromium and python-playwright.");
+                            ui.add_enabled(f.browser, egui::Checkbox::new(&mut f.show_browser, "Show the browser window"))
+                                .on_hover_text("For sites where you have to press play yourself.");
                             ui.checkbox(&mut f.remember_urls, "Remember the video URL and referer");
                         });
                     });
