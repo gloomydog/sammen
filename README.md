@@ -44,7 +44,7 @@ sammen-gui '<ルームコード>'    # ルームコードを入れた状態で�
 - 「Join a room」でルームコードを入れて「Join room」
 - 動画は mpv のウィンドウで操作する。GUI 側には再生状態・参加者・RTT・チャット・アクティビティが出る（mpv の出力は「mpv output」で表示）
 - 実行中は「Next video」欄に URL を入れて「Change」で全員の動画を切り替えられる（ファイルのドロップも可。参加者からはホストへの依頼になる）
-- ルームに入ってからも「⚙ Settings」で名前・画質の上限・テーマを変えられる。テーマは Cyan / Red / Purple / Green / Black / White の 6 つ（開始画面の Appearance でも選べる。次回も残る）
+- ルームに入ってからも「⚙ Settings」で名前・画質の上限・テーマを変えられる。見た目は Dark / Light の 2 つで、どちらもシアンが基調（開始画面の Appearance でも、キャラクターの画像を選んで切り替えられる。次回も残る）
 - タイトルのキャラクターとルームコード横のキャラクターは、起動・開始のたびにランダムな表情になる（クリックでも変わる）。画像は `assets/chibi/`（chibi-all.zip を幅 240px に縮小したもの）をバイナリに埋め込んでいる
 - 名前や詳細設定は次回起動時も残る。動画の URL と Referer は「Remember the video URL and referer」をオンにしたときだけ保存する。bilibili の SESSDATA は保存しない（環境変数 `BILI_SESSDATA` も使える）
 - CLI 版と GUI 版は混在して使える

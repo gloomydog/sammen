@@ -89,8 +89,10 @@ mpv に「止めて」と送ると、mpv から「止まった」イベントが
 - テストの落とし穴：`python -m http.server` は Range に対応していないので、途中から開けない（`start` もシークも効かない）。Range 対応の簡単なサーバーで試すこと
 
 ### テーマ（GUI）
-- 色の定数をやめ、`Palette` を `RwLock` に入れて `pal()` で読む。`Theme`（Cyan / Red / Purple / Green / Black / White）は `Form` に保存
-- White だけ明るいテーマ（egui の Light テーマのスタイルを書き換える）。名前の色は白い背景では読みにくいので 6 割の明るさにする
+- 色の定数をやめ、`Palette` を `RwLock` に入れて `pal()` で読む。`Theme`（Dark / Light。どちらもシアン基調で、文字もシアン系）は `Form` に保存
+  - 最初は 6 色（Cyan / Red / Purple / Green / Black / White）だったが、Dark / Light の 2 つに絞った。古い保存値は White → Light、それ以外 → Dark として読む（`Theme` の手書きの `Deserialize`。読めない値で失敗すると `Form` 全体が既定値に戻ってしまうため）
+- 選択欄はキャラクターの画像（黒い服 = Dark、白い服 = Light。`assets/appearance/`、元は 720px を 200px に縮小）を、それぞれのテーマの背景色の上に並べる
+- Light は egui の Light テーマのスタイルを書き換える。名前の色は白い背景では読みにくいので 6 割の明るさにする（u8 のまま掛けるとあふれて debug ビルドで落ちたので u16 で計算）
 - 反映は `App::ui` の先頭で、`form.theme` が変わったときだけ `apply_theme`
 
 ### 再接続

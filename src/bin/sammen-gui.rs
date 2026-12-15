@@ -84,86 +84,49 @@ const fn rgb(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-/// 暗い背景のテーマ（水色・赤・紫・緑）の共通部分
-const fn dark(accent: u32, on_accent: u32) -> Palette {
-    Palette {
-        light: false,
-        bg: rgb(0x121419),
-        surface: rgb(0x1b1e25),
-        surface2: rgb(0x252933),
-        border: rgb(0x2f3441),
-        hover: rgb(0x2e333f),
-        active: rgb(0x363c4a),
-        text: rgb(0xe6e8ee),
-        muted: rgb(0x8b92a3),
-        accent: rgb(accent),
-        on_accent: rgb(on_accent),
-        green: rgb(0x4cc38a),
-        amber: rgb(0xf0b54a),
-        red: rgb(0xf06a6a),
-    }
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize)]
+enum Theme {
+    #[default]
+    Dark,
+    Light,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-enum Theme {
-    Cyan,
-    Red,
-    #[default]
-    Purple,
-    Green,
-    Black,
-    White,
+/// 以前の版で保存したテーマ（Cyan / Red / … / White）も読めるようにする。
+/// 読めない値で失敗すると、名前など他の設定まで既定値に戻ってしまうため
+impl<'de> Deserialize<'de> for Theme {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(match String::deserialize(d).as_deref() {
+            Ok("Light" | "White") => Theme::Light,
+            _ => Theme::Dark,
+        })
+    }
 }
 
 impl Theme {
-    const ALL: [Theme; 6] = [Theme::Cyan, Theme::Red, Theme::Purple, Theme::Green, Theme::Black, Theme::White];
+    const ALL: [Theme; 2] = [Theme::Dark, Theme::Light];
 
     fn label(self) -> &'static str {
         match self {
-            Theme::Cyan => "Cyan",
-            Theme::Red => "Red",
-            Theme::Purple => "Purple",
-            Theme::Green => "Green",
-            Theme::Black => "Black",
-            Theme::White => "White",
+            Theme::Dark => "Dark",
+            Theme::Light => "Light",
         }
     }
 
+    /// どちらもシアンを基調にする（文字もシアン系）
     fn palette(self) -> Palette {
         match self {
-            Theme::Cyan => dark(0x4fd1e8, 0x061a1f),
-            Theme::Red => dark(0xff6b7f, 0x1f080c),
-            Theme::Purple => dark(0xa98bff, 0x140d26),
-            Theme::Green => dark(0x4cc38a, 0x07180f),
-            // 真っ黒な背景に白黒だけ
-            Theme::Black => Palette {
-                light: false,
-                bg: rgb(0x000000),
-                surface: rgb(0x0e0e0e),
-                surface2: rgb(0x1a1a1a),
-                border: rgb(0x2a2a2a),
-                hover: rgb(0x262626),
-                active: rgb(0x333333),
-                text: rgb(0xf0f0f0),
-                muted: rgb(0x8c8c8c),
-                accent: rgb(0xf0f0f0),
-                on_accent: rgb(0x000000),
-                green: rgb(0x4cc38a),
-                amber: rgb(0xf0b54a),
-                red: rgb(0xf06a6a),
-            },
-            // 白い背景（明るいテーマ）
-            Theme::White => Palette {
+            Theme::Dark => DARK,
+            Theme::Light => Palette {
                 light: true,
-                bg: rgb(0xf3f4f7),
+                bg: rgb(0xeef8fa),
                 surface: rgb(0xffffff),
-                surface2: rgb(0xeceef2),
-                border: rgb(0xd8dbe2),
-                hover: rgb(0xe2e5eb),
-                active: rgb(0xd5d9e1),
-                text: rgb(0x1d2129),
-                muted: rgb(0x687080),
-                accent: rgb(0x262a33),
+                surface2: rgb(0xe3f3f6),
+                border: rgb(0xc4e3e9),
+                hover: rgb(0xd4edf2),
+                active: rgb(0xc2e5ec),
+                text: rgb(0x0a5f70),
+                muted: rgb(0x5a8d97),
+                accent: rgb(0x0891b2),
                 on_accent: rgb(0xffffff),
                 green: rgb(0x1f9d63),
                 amber: rgb(0xb7791f),
@@ -173,8 +136,25 @@ impl Theme {
     }
 }
 
+const DARK: Palette = Palette {
+    light: false,
+    bg: rgb(0x0d1417),
+    surface: rgb(0x142024),
+    surface2: rgb(0x1c2c31),
+    border: rgb(0x26393f),
+    hover: rgb(0x22353b),
+    active: rgb(0x2a4148),
+    text: rgb(0x9fe8f4),
+    muted: rgb(0x5f97a1),
+    accent: rgb(0x4fd1e8),
+    on_accent: rgb(0x04181d),
+    green: rgb(0x4cc38a),
+    amber: rgb(0xf0b54a),
+    red: rgb(0xf06a6a),
+};
+
 /// いま使っているテーマの色（apply_theme で切り替える）
-static PALETTE: std::sync::RwLock<Palette> = std::sync::RwLock::new(dark(0xa98bff, 0x140d26));
+static PALETTE: std::sync::RwLock<Palette> = std::sync::RwLock::new(DARK);
 
 fn pal() -> Palette {
     *PALETTE.read().unwrap()
@@ -196,7 +176,9 @@ fn name_color(name: &str) -> Color32 {
     let h = name.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32);
     let c = NAME_COLORS[h as usize % NAME_COLORS.len()];
     // 白い背景では淡い色が読みにくいので暗くする
-    if pal().light { Color32::from_rgb(c.r() * 3 / 5, c.g() * 3 / 5, c.b() * 3 / 5) } else { c }
+    // u8 のまま掛けるとあふれるので u16 で計算する
+    let dim = |v: u8| (u16::from(v) * 3 / 5) as u8;
+    if pal().light { Color32::from_rgb(dim(c.r()), dim(c.g()), dim(c.b())) } else { c }
 }
 
 /// テーマを切り替える（色を入れ替え、egui の見た目にも反映する）
@@ -254,32 +236,50 @@ fn apply_theme(ctx: &egui::Context, theme: Theme) {
     });
 }
 
-/// テーマの選択（色の丸を並べる）。変わったら true
+/// テーマ選択の画像（キャラクターの服の色で明るさを表す）
+const THEME_IMAGES: [&[u8]; 2] =
+    [include_bytes!("../../assets/appearance/dark.png"), include_bytes!("../../assets/appearance/light.png")];
+
+static THEME_TEXTURES: std::sync::OnceLock<Vec<egui::TextureHandle>> = std::sync::OnceLock::new();
+
+/// テーマの選択（ダーク / ライトの画像を並べる）。変わったら true
 fn theme_picker(ui: &mut Ui, theme: &mut Theme) -> bool {
+    let textures = THEME_TEXTURES.get_or_init(|| {
+        THEME_IMAGES
+            .iter()
+            .enumerate()
+            .map(|(i, bytes)| {
+                let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+                    .expect("embedded image")
+                    .to_rgba8();
+                let size = [img.width() as usize, img.height() as usize];
+                let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                ui.ctx().load_texture(format!("theme-{i}"), color, egui::TextureOptions::LINEAR)
+            })
+            .collect()
+    });
     let mut changed = false;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for t in Theme::ALL {
+    ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+        for (t, tex) in Theme::ALL.into_iter().zip(textures) {
+            let on = *theme == t;
             let tp = t.palette();
-            let (rect, r) = ui.allocate_exact_size(egui::vec2(58.0, 50.0), egui::Sense::click());
-            let center = egui::pos2(rect.center().x, rect.top() + 15.0);
-            let painter = ui.painter();
-            if *theme == t {
-                painter.circle_stroke(center, 15.0, Stroke::new(2.0, pal().accent));
-            } else if r.hovered() {
-                painter.circle_stroke(center, 15.0, Stroke::new(1.0, pal().muted));
-            }
-            // 背景色の円に、テーマの強調色の円を重ねる
-            painter.circle(center, 11.0, tp.bg, Stroke::new(1.0, pal().border));
-            painter.circle_filled(center, 6.5, tp.accent);
-            painter.text(
-                egui::pos2(rect.center().x, rect.bottom() - 7.0),
-                egui::Align2::CENTER_CENTER,
-                t.label(),
-                FontId::proportional(11.5),
-                if *theme == t { pal().text } else { pal().muted },
-            );
-            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && *theme != t {
+            let r = Frame::new()
+                // それぞれのテーマの背景色で見せる
+                .fill(tp.bg)
+                .stroke(if on { Stroke::new(2.0, pal().accent) } else { Stroke::new(1.0, pal().border) })
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    // 幅を固定する（そうしないと 1 つ目が行の幅いっぱいに広がる）
+                    ui.allocate_ui_with_layout(egui::vec2(120.0, 0.0), Layout::top_down(Align::Center), |ui| {
+                        ui.set_width(120.0);
+                        ui.add(egui::Image::new((tex.id(), egui::vec2(112.0, 112.0))));
+                        ui.label(RichText::new(t.label()).strong().color(tp.text));
+                    });
+                })
+                .response
+                .interact(egui::Sense::click());
+            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
                 *theme = t;
                 changed = true;
             }
@@ -1163,4 +1163,23 @@ fn settings_ui(ui: &mut Ui, r: &mut Running, form: &mut Form) {
 
     caption(ui, "Appearance");
     theme_picker(ui, &mut form.theme);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_saved_themes_still_load() {
+        let theme = |v: &str| serde_json::from_str::<Theme>(v).unwrap();
+        assert!(theme(r#""Dark""#) == Theme::Dark);
+        assert!(theme(r#""Light""#) == Theme::Light);
+        // 以前の 6 色の版
+        assert!(theme(r#""White""#) == Theme::Light);
+        assert!(theme(r#""Purple""#) == Theme::Dark);
+        // テーマが読めなくても、名前など他の設定は残る
+        let f: Form = serde_json::from_str(r#"{"name":"aki","theme":"Red"}"#).unwrap();
+        assert_eq!(f.name, "aki");
+        assert!(f.theme == Theme::Dark);
+    }
 }
