@@ -37,7 +37,12 @@ The binaries are written to `target/release/`. Windows is not supported.
 
 ## Usage
 
-With the GUI, choose **Host a room** or **Join a room**. With the CLI:
+With the GUI, choose **Host a room** or **Join a room**. 
+![](assets/image1.png)
+![](assets/image2.png)
+
+
+With the CLI:
 
 ```sh
 sammen host 'https://www.youtube.com/watch?v=...'   # or a local file; prints a room code
