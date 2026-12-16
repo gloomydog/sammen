@@ -1,9 +1,5 @@
 # sammen
 
-[日本語（詳しい説明）](README.ja.md)
-
-Serverless watch parties for [mpv](https://mpv.io). *Sammen* is Norwegian for "together".
-
 Everyone plays the video on their own PC with mpv and yt-dlp. Only play/pause, seeks, position, speed and chat go over the network, peer-to-peer via [iroh](https://iroh.computer).
 
 - Join with a five-word room code such as `acorn-blimp-cider-dusk-ember`
@@ -71,4 +67,4 @@ Run `sammen --help` for all options.
 
 ## License
 
-[MIT](LICENSE). The room-code word list (`src/words.txt`) is based on the [EFF short wordlist](https://www.eff.org/dice), licensed under CC BY by the Electronic Frontier Foundation.
+[MIT](LICENSE). 
